@@ -1,0 +1,16 @@
+{
+  "name": "shinshort",
+  "short_name": "shinshort",
+  "description": "Mobile-first anime short recap editor & renderer",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#6366f1",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
