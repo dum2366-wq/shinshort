@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>shinshort — Anime Short Recap</title>
+  <title>shinshort v2 — Anime Short Recap</title>
   <link rel="manifest" href="/static/manifest.json" />
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
   <meta name="theme-color" content="#4f46e5" />
@@ -14,7 +14,7 @@
   <header class="container">
     <div class="row" style="justify-content: space-between; padding: 6px 0;">
       <div>
-        <strong style="font-size: 18px;">shinshort</strong>
+        <strong style="font-size: 18px;">shinshort <span class="muted">v2</span></strong>
         <span id="active-project-label" class="muted" style="margin-left: 6px;">Belum ada proyek</span>
       </div>
       <button id="btn-save-project" class="btn btn-primary btn-sm">Simpan</button>
@@ -22,11 +22,11 @@
   </header>
 
   <main class="container">
-    <!-- TAB 1: PROYEK & PARSER -->
-    <section id="tab-project" class="tab-panel active">
+    <!-- TAB 1: MEDIA -->
+    <section id="tab-media" class="tab-panel active">
       <div class="card">
-        <h3 style="margin-top:0;">Proyek Tersimpan</h3>
-        <div class="row" style="margin-bottom: 10px;">
+        <h3 style="margin-top:0;">Proyek</h3>
+        <div class="row" style="margin-bottom: 8px;">
           <input id="new-project-name" type="text" placeholder="Nama proyek baru..." style="flex:1;" />
           <button id="btn-create-project" class="btn btn-primary">Buat</button>
         </div>
@@ -38,18 +38,29 @@
       </div>
 
       <div class="card">
-        <h3 style="margin-top:0;">Video Sumber</h3>
+        <h3 style="margin-top:0;">Video Sumber &amp; MKV Tools</h3>
         <p class="muted" id="input-dir-label">Folder input: -</p>
         <div class="row" style="margin-bottom: 8px;">
           <select id="video-select" style="flex:1;"></select>
           <button id="btn-refresh-videos" class="btn">Refresh</button>
         </div>
-        <div class="row">
+        <div class="row" style="margin-bottom: 8px;">
           <input id="upload-video-input" type="file" accept=".mp4,.mkv,.mov,.webm" style="flex:1;" />
           <button id="btn-upload-video" class="btn">Upload</button>
         </div>
+        <div class="row" style="gap:6px;">
+          <button id="btn-inspect-media" class="btn btn-sm">Inspeksi Trek</button>
+          <button id="btn-extract-sub" class="btn btn-sm">Ekstrak .srt</button>
+          <button id="btn-detect-seg" class="btn btn-sm">Deteksi Segmen</button>
+          <button id="btn-make-proxy" class="btn btn-sm">Buat Proxy 480p</button>
+        </div>
+        <div id="media-inspect-out" class="muted" style="margin-top:8px;"></div>
+        <div id="segments-out" style="margin-top:8px;"></div>
       </div>
+    </section>
 
+    <!-- TAB 2: RECAP -->
+    <section id="tab-recap" class="tab-panel">
       <div class="card">
         <h3 style="margin-top:0;">Paste Output anime-short-recap</h3>
         <textarea id="recap-textarea" placeholder="Tempel Bagian B, Bagian C, dan opsional Bagian D di sini..."></textarea>
@@ -57,12 +68,26 @@
           <button id="btn-parse-recap" class="btn btn-primary" style="flex:1;">Parse &amp; Buat Beat</button>
         </div>
       </div>
+
+      <div class="card">
+        <h3 style="margin-top:0;">AI Gemini Langsung <span id="gemini-badge" class="muted">(cek...)</span></h3>
+        <div class="row" style="margin-bottom:8px;">
+          <select id="gemini-model-select" style="flex:1;">
+            <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+            <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+            <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+          </select>
+          <button id="btn-ai-recap" class="btn btn-primary">Generate Recap</button>
+        </div>
+        <button id="btn-ai-metadata" class="btn btn-sm" style="width:100%;">Generate Metadata (Judul/Caption/Hashtag)</button>
+        <div id="metadata-out" class="muted" style="margin-top:8px;"></div>
+      </div>
     </section>
 
-    <!-- TAB 2: EDITOR BEAT -->
+    <!-- TAB 3: BEATS -->
     <section id="tab-beats" class="tab-panel">
       <div class="card row" style="justify-content: space-between;">
-        <button id="btn-track-all" class="btn btn-primary">Hitung Auto-Track Semua Beat</button>
+        <button id="btn-track-all" class="btn btn-primary">Auto-Track Semua</button>
         <label class="row muted" style="font-size: 13px;">
           <input id="toggle-safe-zone" type="checkbox" style="width:20px;min-height:20px;" />
           Safe Zone
@@ -71,23 +96,34 @@
       <div id="beats-list"></div>
     </section>
 
-    <!-- TAB 3: STYLE, TTS & BGM -->
+    <!-- TAB 4: STYLE -->
     <section id="tab-style" class="tab-panel">
       <div class="card">
-        <h3 style="margin-top:0;">TTS &amp; Voice-Over</h3>
+        <h3 style="margin-top:0;">Preset Channel</h3>
+        <div class="row" style="margin-bottom:8px;">
+          <select id="preset-select" style="flex:1;"></select>
+          <button id="btn-load-preset" class="btn btn-sm">Muat</button>
+        </div>
+        <div class="row">
+          <input id="new-preset-name" type="text" placeholder="Nama preset baru..." style="flex:1;" />
+          <button id="btn-save-preset" class="btn btn-primary btn-sm">Simpan Preset</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin-top:0;">TTS &amp; Subtitle</h3>
         <div class="grid-2">
           <div>
             <label class="muted">Suara</label>
             <select id="tts-voice">
-              <option value="id-ID-ArdiNeural">id-ID-ArdiNeural (Pria)</option>
-              <option value="id-ID-GadisNeural">id-ID-GadisNeural (Wanita)</option>
+              <option value="id-ID-ArdiNeural">id-ID-ArdiNeural</option>
+              <option value="id-ID-GadisNeural">id-ID-GadisNeural</option>
             </select>
           </div>
           <div>
             <label class="muted">Kecepatan</label>
             <select id="tts-rate">
               <option value="+0%">+0%</option>
-              <option value="+5%">+5%</option>
               <option value="+10%">+10%</option>
               <option value="+15%">+15%</option>
               <option value="+20%">+20%</option>
@@ -95,58 +131,78 @@
             </select>
           </div>
         </div>
-        <div style="margin-top:8px;">
-          <label class="muted">Jeda Nafas Antar Beat (detik)</label>
-          <input id="tts-pad" type="number" step="0.05" min="0" max="1" value="0.15" />
-        </div>
-      </div>
-
-      <div class="card">
-        <h3 style="margin-top:0;">Subtitle &amp; Hook Headline</h3>
-        <label class="row" style="margin-bottom:8px;">
-          <input id="sub-enabled" type="checkbox" checked style="width:20px;min-height:20px;" />
-          <span>Aktifkan Subtitle Dinamis</span>
-        </label>
-        <div class="grid-2">
+        <div class="grid-2" style="margin-top:8px;">
           <div>
-            <label class="muted">Posisi Bawah (%)</label>
+            <label class="muted">Gaya Subtitle</label>
+            <select id="sub-style">
+              <option value="karaoke_yellow">Karaoke Yellow</option>
+              <option value="bold_white_pop">Bold White Pop</option>
+              <option value="neon_box">Neon Box</option>
+              <option value="minimal">Minimal</option>
+            </select>
+          </div>
+          <div>
+            <label class="muted">MarginV (%)</label>
             <input id="sub-margin" type="number" min="10" max="35" value="22" />
           </div>
-          <div>
-            <label class="muted">Kata per Tampilan</label>
-            <input id="sub-words" type="number" min="1" max="6" value="3" />
-          </div>
         </div>
         <div style="margin-top:8px;">
-          <label class="muted">Hook Headline (3 dtk pertama)</label>
+          <label class="muted">Hook 3 Detik</label>
           <select id="hook-options-select" style="margin-bottom:6px;"></select>
-          <input id="sub-hook" type="text" placeholder="Teks hook atas (opsional)..." />
+          <input id="sub-hook" type="text" placeholder="Teks hook atas..." />
+        </div>
+        <div style="margin-top:8px;">
+          <label class="muted">CTA Penutup (2.5 dtk akhir)</label>
+          <input id="sub-cta" type="text" placeholder="Follow untuk part 2!" />
         </div>
       </div>
 
       <div class="card">
-        <h3 style="margin-top:0;">BGM &amp; Anti-Reused Polish</h3>
+        <h3 style="margin-top:0;">BGM, SFX &amp; Polish</h3>
         <div class="row" style="margin-bottom:8px;">
           <select id="bgm-select" style="flex:1;"></select>
           <input id="upload-bgm-input" type="file" accept=".mp3,.wav,.m4a" style="flex:1;" />
-          <button id="btn-upload-bgm" class="btn">Upload BGM</button>
+          <button id="btn-upload-bgm" class="btn btn-sm">Upload BGM</button>
         </div>
-        <div>
-          <label class="muted">Volume BGM (%): <span id="bgm-vol-val">12</span>%</label>
-          <input id="bgm-volume" type="range" min="0" max="40" value="12" />
+        <label class="muted">Volume BGM: <span id="bgm-vol-val">12</span>%</label>
+        <input id="bgm-volume" type="range" min="0" max="40" value="12" />
+        <div class="row" style="margin-top:10px; gap:12px;">
+          <label class="row"><input id="polish-hflip" type="checkbox" style="width:18px;min-height:18px;" /> Mirror</label>
+          <label class="row"><input id="polish-color" type="checkbox" style="width:18px;min-height:18px;" /> Color</label>
+          <label class="row"><input id="polish-vignette" type="checkbox" style="width:18px;min-height:18px;" /> Vignette</label>
+          <label class="row"><input id="polish-grain" type="checkbox" style="width:18px;min-height:18px;" /> Grain</label>
+          <label class="row"><input id="polish-progress" type="checkbox" style="width:18px;min-height:18px;" /> Progress Bar</label>
         </div>
-        <div class="row" style="margin-top:10px; gap:14px;">
-          <label class="row"><input id="polish-hflip" type="checkbox" style="width:20px;min-height:20px;" /> Mirror</label>
-          <label class="row"><input id="polish-color" type="checkbox" style="width:20px;min-height:20px;" /> Color Tweak</label>
-          <label class="row"><input id="polish-zoom" type="checkbox" style="width:20px;min-height:20px;" /> Zoom Pulse</label>
+        <div style="margin-top:8px;">
+          <input id="polish-watermark" type="text" placeholder="Watermark teks (opsional)..." />
         </div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin-top:0;">Auto-Thumbnail</h3>
+        <button id="btn-thumb-cand" class="btn btn-sm" style="margin-bottom:8px;">Ambil Kandidat Frame</button>
+        <div id="thumb-candidates" class="row"></div>
       </div>
     </section>
 
-    <!-- TAB 4: RENDER & EXPORT -->
-    <section id="tab-render" class="tab-panel">
+    <!-- TAB 5: QUEUE -->
+    <section id="tab-queue" class="tab-panel">
       <div class="card">
-        <h3 style="margin-top:0;">Render Video</h3>
+        <h3 style="margin-top:0;">Antrean Render</h3>
+        <div class="row" style="margin-bottom:10px;">
+          <button id="btn-enqueue-draft" class="btn btn-primary btn-sm">+ Antre Draft</button>
+          <button id="btn-enqueue-final" class="btn btn-success btn-sm">+ Antre Final</button>
+          <button id="btn-queue-pause" class="btn btn-sm">Pause</button>
+          <button id="btn-queue-resume" class="btn btn-sm">Resume</button>
+        </div>
+        <div id="queue-list" class="muted">Memuat antrean...</div>
+      </div>
+    </section>
+
+    <!-- TAB 6: EXPORT -->
+    <section id="tab-export" class="tab-panel">
+      <div class="card">
+        <h3 style="margin-top:0;">Render Cepat</h3>
         <div class="grid-2" style="margin-bottom: 10px;">
           <button id="btn-render-draft" class="btn btn-primary">Render Draft (540p)</button>
           <button id="btn-render-final" class="btn btn-success">Export Final (1080p)</button>
@@ -157,7 +213,7 @@
             <span id="render-pct">0%</span>
           </div>
           <div style="height:8px; background:#334155; border-radius:4px; margin:8px 0; overflow:hidden;">
-            <div id="render-bar" style="height:100%; width:0%; background:#6366f1; transition:width 0.3s;"></div>
+            <div id="render-bar" style="height:100%; width:0%; background:#6366f1;"></div>
           </div>
           <div id="render-msg" class="muted">Belum ada proses render.</div>
           <pre id="render-err" class="muted" style="color:#f87171; white-space:pre-wrap; display:none;"></pre>
@@ -165,21 +221,31 @@
       </div>
 
       <div class="card">
-        <h3 style="margin-top:0;">Download &amp; Cache</h3>
-        <div class="grid-2" style="margin-bottom: 10px;">
-          <a id="dl-draft" class="btn" href="#" target="_blank">Download Draft</a>
-          <a id="dl-final" class="btn btn-success" href="#" target="_blank">Download Final</a>
+        <h3 style="margin-top:0;">Download &amp; Telegram</h3>
+        <div class="grid-2" style="margin-bottom: 8px;">
+          <a id="dl-draft" class="btn" href="#" target="_blank">Draft MP4</a>
+          <a id="dl-final" class="btn btn-success" href="#" target="_blank">Final MP4</a>
+          <a id="dl-srt" class="btn" href="#" target="_blank">caption.srt</a>
+          <a id="dl-pack" class="btn btn-primary" href="#" target="_blank">export_pack.zip</a>
         </div>
+        <button id="btn-send-tg" class="btn" style="width:100%; margin-bottom:8px;">Kirim ke Telegram</button>
         <button id="btn-clear-cache" class="btn btn-danger" style="width:100%;">Bersihkan Cache Klip</button>
+      </div>
+
+      <div class="card">
+        <h3 style="margin-top:0;">Kesehatan Perangkat</h3>
+        <div id="health-box" class="muted">Memuat status...</div>
       </div>
     </section>
   </main>
 
   <nav class="tab-bar">
-    <button class="tab-btn active" data-tab="tab-project">1. Proyek</button>
-    <button class="tab-btn" data-tab="tab-beats">2. Beat</button>
-    <button class="tab-btn" data-tab="tab-style">3. Style</button>
-    <button class="tab-btn" data-tab="tab-render">4. Render</button>
+    <button class="tab-btn active" data-tab="tab-media">Media</button>
+    <button class="tab-btn" data-tab="tab-recap">Recap</button>
+    <button class="tab-btn" data-tab="tab-beats">Beats</button>
+    <button class="tab-btn" data-tab="tab-style">Style</button>
+    <button class="tab-btn" data-tab="tab-queue">Queue</button>
+    <button class="tab-btn" data-tab="tab-export">Export</button>
   </nav>
 
   <script src="/static/app.js"></script>

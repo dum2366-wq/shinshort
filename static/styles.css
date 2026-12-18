@@ -68,7 +68,7 @@ textarea { min-height: 88px; resize: vertical; }
   background: #020617;
   border-top: 1px solid var(--border);
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(6, 1fr);
   z-index: 50;
 }
 .tab-btn {

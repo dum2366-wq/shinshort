@@ -1,13 +1,15 @@
 import json
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-from app.config import BGM_DIR, FFMPEG_THREADS
+from app.config import BGM_DIR, FFMPEG_THREADS, SFX_DIR
 from app.framing import build_framing_filter
 from app.models import Beat, Project, project_dir
-from app.subtitle import generate_ass_subtitle
+from app.queue_manager import read_thermal_celsius
+from app.subtitle import export_srt, generate_ass_subtitle
 from app.tts_engine import generate_tts, probe_audio_duration, proportional_word_timings
 
 
@@ -87,14 +89,16 @@ def _render_beat_segment(
     out_w: int,
     out_h: int,
     has_source_audio: bool,
+    audio_track_index: int,
     hflip: bool,
     color_tweak: bool,
     zoom_pulse: bool,
+    vignette: bool,
+    grain: bool,
 ) -> None:
     clip_start = max(0.0, beat.start)
     clip_dur = max(0.1, beat.end - beat.start)
 
-    # Determine trim / slow / freeze
     trim_start_offset = 0.0
     read_dur = clip_dur
     speed_factor = 1.0
@@ -105,12 +109,11 @@ def _render_beat_segment(
             trim_start_offset = clip_dur - target_dur
             read_dur = target_dur
         else:
-            # auto or trim_end: trim from end
             read_dur = target_dur
     elif clip_dur < target_dur:
         ratio = target_dur / clip_dur
         if ratio <= 1.25:
-            speed_factor = 1.0 / ratio  # >= 0.8x
+            speed_factor = 1.0 / ratio
         else:
             speed_factor = 0.8
             stretched_dur = clip_dur / 0.8
@@ -122,9 +125,13 @@ def _render_beat_segment(
         out_w=out_w,
         out_h=out_h,
         offset_x=beat.offset_x,
+        offset_y=beat.offset_y,
+        zoom=beat.zoom,
         hflip=hflip,
         color_tweak=color_tweak,
         zoom_pulse=zoom_pulse,
+        vignette=vignette,
+        grain=grain,
     )
 
     v_post = []
@@ -134,16 +141,13 @@ def _render_beat_segment(
         v_post.append(f"tpad=stop_mode=clone:stop_duration={pad_dur:.3f}")
     v_post.append("fps=30")
     v_post.append("format=yuv420p")
-    v_post_str = ",".join(v_post)
+    filter_complex = f"{framing_fg};[vframed]{','.join(v_post)}[vout]"
 
-    filter_complex = f"{framing_fg};[vframed]{v_post_str}[vout]"
-
-    # Audio mixing: input 1 is TTS/custom audio; optional source audio if volume > 0
     use_src_audio = has_source_audio and beat.source_volume > 0
     if use_src_audio:
         src_vol = max(0.0, min(0.25, beat.source_volume / 100.0))
         filter_complex += (
-            f";[0:a]atrim=0:{read_dur:.3f},asetpts=PTS-STARTPTS,"
+            f";[0:a:{audio_track_index}]atrim=0:{read_dur:.3f},asetpts=PTS-STARTPTS,"
             f"aresample=44100,aformat=channel_layouts=stereo,volume={src_vol:.2f}[asrc];"
             f"[1:a]aresample=44100,aformat=channel_layouts=stereo,apad=whole_dur={target_dur:.3f}[atts];"
             f"[asrc][atts]amix=inputs=2:duration=longest:normalize=0[aout]"
@@ -203,6 +207,8 @@ def render_project(
     progress_cb: Optional[Callable[[int, str], None]] = None,
     use_mock_tts: bool = False,
 ) -> Path:
+    t_start = time.time()
+
     def report(pct: int, msg: str) -> None:
         if progress_cb:
             progress_cb(pct, msg)
@@ -228,15 +234,16 @@ def render_project(
         raise ValueError("Tidak ada beat untuk dirender.")
 
     all_word_events: List[Dict] = []
+    sfx_timeline: List[Dict] = []
     segment_paths: List[Path] = []
     timeline_cursor = 0.0
     total_beats = len(beats)
+    eff_hflip = project.polish.hflip or project.polish.mirror_h
 
     for idx, beat in enumerate(beats):
         pct = int(5 + (idx / total_beats) * 65)
         report(pct, f"Memproses {beat.code} ({idx + 1}/{total_beats})...")
 
-        # 1. Audio (custom or TTS)
         if beat.custom_audio_path and Path(beat.custom_audio_path).exists():
             audio_path = Path(beat.custom_audio_path)
             audio_dur = probe_audio_duration(audio_path)
@@ -274,7 +281,6 @@ def render_project(
         beat.word_timings = word_timings
         target_dur = max(0.5, audio_dur + project.tts.pause_pad)
 
-        # Accumulate global word timings
         for w in word_timings:
             all_word_events.append(
                 {
@@ -283,9 +289,18 @@ def render_project(
                     "end": round(timeline_cursor + w["end"], 3),
                 }
             )
+
+        for sfx in beat.sfx_events:
+            sfx_p = SFX_DIR / sfx.file
+            if sfx_p.exists():
+                sfx_timeline.append({
+                    "path": sfx_p,
+                    "delay_ms": int((timeline_cursor + max(0.0, sfx.offset_sec)) * 1000),
+                    "volume": max(0.0, min(1.0, sfx.volume / 100.0)),
+                })
+
         timeline_cursor += target_dur
 
-        # 2. Render segment
         seg_path = seg_dir / f"seg_{idx:03d}_{beat.id}.mp4"
         _render_beat_segment(
             beat=beat,
@@ -296,13 +311,15 @@ def render_project(
             out_w=out_w,
             out_h=out_h,
             has_source_audio=has_src_audio,
-            hflip=project.polish.hflip,
+            audio_track_index=project.audio_track_index,
+            hflip=eff_hflip,
             color_tweak=project.polish.color_tweak,
             zoom_pulse=project.polish.zoom_pulse,
+            vignette=project.polish.vignette,
+            grain=project.polish.grain,
         )
         segment_paths.append(seg_path)
 
-    # 3. Concat segments
     report(75, "Menggabungkan semua segmen...")
     concat_list = pdir / f"concat_{mode}.txt"
     concat_list.write_text(
@@ -326,11 +343,10 @@ def render_project(
         ]
     )
 
-    # 4. Subtitle .ass + BGM + Final encode
-    report(85, "Menambahkan subtitle & audio akhir...")
+    report(85, "Menambahkan subtitle, polish & audio akhir...")
     ass_name = f"sub_{mode}.ass"
     ass_path = pdir / ass_name
-    if project.subtitle.enabled or project.subtitle.hook_text.strip():
+    if project.subtitle.enabled or project.subtitle.hook_text.strip() or project.subtitle.cta_text.strip():
         generate_ass_subtitle(
             output_path=ass_path,
             word_events=all_word_events if project.subtitle.enabled else [],
@@ -341,7 +357,14 @@ def render_project(
             words_per_cue=project.subtitle.words_per_cue,
             hook_text=project.subtitle.hook_text,
             hook_duration=project.subtitle.hook_duration,
+            style_preset=project.subtitle.style_preset,
+            pop_anim=project.subtitle.pop_anim,
+            cta_text=project.subtitle.cta_text,
+            cta_duration=project.subtitle.cta_duration,
+            total_duration=timeline_cursor,
         )
+    if all_word_events:
+        export_srt(pdir / "caption.srt", all_word_events, words_per_cue=max(3, project.subtitle.words_per_cue))
 
     out_filename = f"output_{mode}.mp4"
     final_path = pdir / out_filename
@@ -352,63 +375,81 @@ def render_project(
         if cand.exists():
             bgm_path = cand
 
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-threads",
-        str(FFMPEG_THREADS),
-        "-i",
-        str(merged_path),
-    ]
+    cmd = ["ffmpeg", "-y", "-threads", str(FFMPEG_THREADS), "-i", str(merged_path)]
+    input_idx = 1
+
+    bgm_idx = None
     if bgm_path:
         cmd.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
+        bgm_idx = input_idx
+        input_idx += 1
+
+    sfx_indices = []
+    for sfx_item in sfx_timeline:
+        cmd.extend(["-i", str(sfx_item["path"])])
+        sfx_indices.append((input_idx, sfx_item))
+        input_idx += 1
 
     vf_parts = []
     if ass_path.exists():
         vf_parts.append(f"ass={ass_name}")
+    if project.polish.progress_bar and timeline_cursor > 0:
+        bar_h = max(4, int(out_h * 0.005))
+        col = project.polish.progress_bar_color.lstrip("#")
+        vf_parts.append(f"drawbox=x=0:y=0:w=iw*t/{timeline_cursor:.2f}:h={bar_h}:color=0x{col}@0.9:t=fill")
+    if project.polish.watermark_text.strip():
+        wm = project.polish.watermark_text.strip().replace(":", "\\:").replace("'", "")
+        fsize = max(18, int(26 * (out_w / 1080.0)))
+        op = max(0.1, min(1.0, project.polish.watermark_opacity))
+        vf_parts.append(f"drawtext=text='{wm}':x=24:y=36:fontsize={fsize}:fontcolor=white@{op:.2f}")
 
-    if bgm_path:
+    # Audio graph
+    audio_chains = []
+    mix_labels = ["[0:a]"]
+    if bgm_idx is not None:
         bgm_vol = max(0.0, min(0.5, project.bgm.volume / 100.0))
         fade_start = max(0.0, timeline_cursor - project.bgm.fade_out)
-        af = (
-            f"[1:a]aresample=44100,aformat=channel_layouts=stereo,"
-            f"volume={bgm_vol:.2f},afade=t=out:st={fade_start:.2f}:d={project.bgm.fade_out:.2f}[bgm];"
-            f"[0:a][bgm]amix=inputs=2:duration=first:normalize=0[aout]"
+        audio_chains.append(
+            f"[{bgm_idx}:a]aresample=44100,aformat=channel_layouts=stereo,"
+            f"volume={bgm_vol:.2f},afade=t=out:st={fade_start:.2f}:d={project.bgm.fade_out:.2f}[bgm]"
         )
+        mix_labels.append("[bgm]")
+
+    for s_idx, s_info in sfx_indices:
+        lbl = f"[sfx{s_idx}]"
+        audio_chains.append(
+            f"[{s_idx}:a]aresample=44100,aformat=channel_layouts=stereo,"
+            f"volume={s_info['volume']:.2f},adelay={s_info['delay_ms']}|{s_info['delay_ms']}{lbl}"
+        )
+        mix_labels.append(lbl)
+
+    if len(mix_labels) > 1:
+        audio_chains.append(f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:normalize=0[aout]")
+        af_str = ";".join(audio_chains)
         if vf_parts:
-            cmd.extend(["-filter_complex", f"[0:v]{','.join(vf_parts)}[vout];{af}", "-map", "[vout]", "-map", "[aout]"])
+            cmd.extend(["-filter_complex", f"[0:v]{','.join(vf_parts)}[vout];{af_str}", "-map", "[vout]", "-map", "[aout]"])
         else:
-            cmd.extend(["-filter_complex", af, "-map", "0:v", "-map", "[aout]"])
+            cmd.extend(["-filter_complex", af_str, "-map", "0:v", "-map", "[aout]"])
     else:
         if vf_parts:
             cmd.extend(["-vf", ",".join(vf_parts)])
 
-    cmd.extend(
-        [
-            "-c:v",
-            "libx264",
-            "-preset",
-            preset,
-            "-crf",
-            crf,
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-b:a",
-            abitrate,
-            "-ar",
-            "44100",
-            "-ac",
-            "2",
-        ]
-    )
+    cmd.extend([
+        "-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", abitrate, "-ar", "44100", "-ac", "2",
+    ])
     if is_final:
         cmd.extend(["-movflags", "+faststart"])
     cmd.append(str(final_path))
 
-    # Run with cwd=pdir so ass=sub_{mode}.ass is a safe relative path
     _run_ffmpeg(cmd, cwd=pdir)
+
+    project.render_stats = {
+        "mode": mode,
+        "duration_sec": round(time.time() - t_start, 2),
+        "file_size_mb": round(final_path.stat().st_size / (1024 * 1024), 2),
+        "temp_c": read_thermal_celsius(),
+    }
 
     report(100, "Selesai!")
     return final_path

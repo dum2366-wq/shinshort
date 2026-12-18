@@ -9,16 +9,31 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
+from app.ai_recap import (
+    generate_metadata_with_gemini,
+    generate_recap_with_gemini,
+    is_gemini_available,
+)
+from app.audio_fx import convert_mic_recording, list_sfx_files
 from app.config import (
     AUDIO_EXTENSIONS,
     BASE_DIR,
     BGM_DIR,
     DEFAULT_INPUT_DIR,
+    GEMINI_MODEL,
     INPUT_DIR,
+    SFX_DIR,
     VIDEO_EXTENSIONS,
     ensure_dirs,
 )
-from app.framing import compute_track_profile
+from app.framing import HAS_OPENCV, compute_track_profile, has_animeface_cascade
+from app.media_tools import (
+    create_ai_proxy,
+    detect_segments,
+    extract_subtitle_track,
+    inspect_media_streams,
+    split_video_segment,
+)
 from app.models import (
     Project,
     delete_project,
@@ -27,17 +42,26 @@ from app.models import (
     project_dir,
     save_project,
 )
+from app.notifier import build_export_pack, is_telegram_configured, send_to_telegram
 from app.parser import parse_recap_output
+from app.presets import ChannelPreset, delete_preset, list_presets, load_preset, save_preset
+from app.queue_manager import (
+    QueueItem,
+    get_free_disk_gb,
+    queue_manager,
+    read_thermal_celsius,
+)
 from app.renderer import (
     clear_project_cache,
     extract_preview_frame,
     probe_media,
     render_project,
 )
+from app.thumbnail import extract_thumbnail_candidates, render_thumbnail
 
 ensure_dirs()
 
-app = FastAPI(title="shinshort", version="1.0.0")
+app = FastAPI(title="shinshort", version="2.0.0")
 
 STATIC_DIR = BASE_DIR / "static"
 TEMPLATES_DIR = BASE_DIR / "templates"
@@ -47,7 +71,6 @@ TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
-# Single active render job lock (protects phone CPU/RAM)
 _render_lock = threading.Lock()
 _render_status: Dict[str, Dict] = {}
 
@@ -74,9 +97,40 @@ def _resolve_video_path(filename: Optional[str]) -> Optional[Path]:
     return None
 
 
+def _queue_render_handler(item: QueueItem, progress_cb) -> None:
+    proj = load_project(item.project_id)
+    if not proj:
+        raise RuntimeError("Proyek tidak ditemukan")
+    video_path = _resolve_video_path(proj.source_video)
+    if not video_path:
+        raise RuntimeError("Video sumber tidak ditemukan")
+    out_path = render_project(proj, video_path, mode=item.mode, progress_cb=progress_cb)
+    if item.mode == "draft":
+        proj.draft_output = out_path.name
+    else:
+        proj.final_output = out_path.name
+    save_project(proj)
+
+
+queue_manager.set_render_handler(_queue_render_handler)
+
+
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
     return templates.TemplateResponse("index.html", {"request": request})
+
+
+@app.get("/api/system/health")
+async def system_health():
+    return {
+        "disk_free_gb": get_free_disk_gb(),
+        "thermal_c": read_thermal_celsius(),
+        "opencv": HAS_OPENCV,
+        "animeface_cascade": has_animeface_cascade(),
+        "gemini_available": is_gemini_available(),
+        "gemini_model": GEMINI_MODEL,
+        "telegram_configured": is_telegram_configured(),
+    }
 
 
 @app.get("/api/media/videos")
@@ -90,16 +144,66 @@ async def list_videos():
             if f.is_file() and f.suffix.lower() in VIDEO_EXTENSIONS and f.name not in seen:
                 seen.add(f.name)
                 info = probe_media(f)
-                items.append(
-                    {
-                        "name": f.name,
-                        "size_mb": round(f.stat().st_size / (1024 * 1024), 1),
-                        "duration": round(info.get("duration", 0.0), 1),
-                        "width": info.get("width", 0),
-                        "height": info.get("height", 0),
-                    }
-                )
+                items.append({
+                    "name": f.name,
+                    "size_mb": round(f.stat().st_size / (1024 * 1024), 1),
+                    "duration": round(info.get("duration", 0.0), 1),
+                    "width": info.get("width", 0),
+                    "height": info.get("height", 0),
+                })
     return {"input_dir": str(INPUT_DIR), "videos": items}
+
+
+@app.get("/api/media/inspect/{filename}")
+async def api_inspect_media(filename: str):
+    vp = _resolve_video_path(filename)
+    if not vp:
+        raise HTTPException(404, "Video tidak ditemukan")
+    return inspect_media_streams(vp)
+
+
+@app.post("/api/media/extract-sub")
+async def api_extract_sub(filename: str = Form(...), sub_index: int = Form(0)):
+    vp = _resolve_video_path(filename)
+    if not vp:
+        raise HTTPException(404, "Video tidak ditemukan")
+    out_srt = DEFAULT_INPUT_DIR / f"{vp.stem}_track{sub_index}.srt"
+    extract_subtitle_track(vp, sub_index, out_srt)
+    return {"srt_file": out_srt.name, "text": out_srt.read_text(encoding="utf-8", errors="ignore")[:8000]}
+
+
+@app.post("/api/media/detect-segments")
+async def api_detect_segments(filename: str = Form(...)):
+    vp = _resolve_video_path(filename)
+    if not vp:
+        raise HTTPException(404, "Video tidak ditemukan")
+    return {"segments": detect_segments(vp)}
+
+
+@app.post("/api/media/split-segment")
+async def api_split_segment(
+    filename: str = Form(...),
+    start: float = Form(...),
+    end: float = Form(...),
+    label: str = Form("segmen"),
+):
+    vp = _resolve_video_path(filename)
+    if not vp:
+        raise HTTPException(404, "Video tidak ditemukan")
+    safe_lbl = "".join(c for c in label if c.isalnum() or c in "-_") or "seg"
+    out_mp4 = DEFAULT_INPUT_DIR / f"{vp.stem}_{safe_lbl}.mp4"
+    split_video_segment(vp, start, end, out_mp4)
+    return {"filename": out_mp4.name}
+
+
+@app.post("/api/media/proxy")
+async def api_create_proxy(filename: str = Form(...)):
+    vp = _resolve_video_path(filename)
+    if not vp:
+        raise HTTPException(404, "Video tidak ditemukan")
+    out_mp4 = DEFAULT_INPUT_DIR / f"{vp.stem}_proxy480p.mp4"
+    create_ai_proxy(vp, out_mp4)
+    return {"filename": out_mp4.name}
 
 
 @app.post("/api/media/upload-video")
@@ -121,11 +225,7 @@ async def upload_video(file: UploadFile = File(...)):
 @app.get("/api/media/bgm")
 async def list_bgm():
     BGM_DIR.mkdir(parents=True, exist_ok=True)
-    items = [
-        f.name
-        for f in sorted(BGM_DIR.iterdir())
-        if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS
-    ]
+    items = [f.name for f in sorted(BGM_DIR.iterdir()) if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS]
     return {"bgm": items}
 
 
@@ -143,6 +243,32 @@ async def upload_bgm(file: UploadFile = File(...)):
                 break
             out.write(chunk)
     return {"filename": dest.name}
+
+
+@app.get("/api/media/sfx")
+async def api_list_sfx():
+    return {"sfx": list_sfx_files()}
+
+
+@app.post("/api/media/upload-sfx")
+async def api_upload_sfx(file: UploadFile = File(...)):
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in AUDIO_EXTENSIONS:
+        raise HTTPException(400, f"Format audio tidak didukung: {ext}")
+    SFX_DIR.mkdir(parents=True, exist_ok=True)
+    dest = SFX_DIR / Path(file.filename).name
+    with open(dest, "wb") as out:
+        shutil.copyfileobj(file.file, out)
+    return {"filename": dest.name}
+
+
+@app.delete("/api/media/sfx/{filename}")
+async def api_delete_sfx(filename: str):
+    target = SFX_DIR / Path(filename).name
+    if target.exists():
+        target.unlink()
+        return {"ok": True}
+    raise HTTPException(404, "SFX tidak ditemukan")
 
 
 @app.get("/api/projects")
@@ -200,6 +326,42 @@ async def api_parse_recap(project_id: str, req: ParseRequest):
     return proj.model_dump()
 
 
+@app.post("/api/projects/{project_id}/ai-recap")
+async def api_ai_recap(
+    project_id: str,
+    model: str = Form(""),
+    srt_text: str = Form(""),
+    use_video: bool = Form(True),
+):
+    proj = load_project(project_id)
+    if not proj:
+        raise HTTPException(404, "Proyek tidak ditemukan")
+    vp = _resolve_video_path(proj.source_video) if use_video else None
+    raw = generate_recap_with_gemini(video_path=vp, srt_text=srt_text, model=model or None)
+    beats, hooks = parse_recap_output(raw)
+    proj.raw_recap_text = raw
+    proj.beats = beats
+    proj.hook_options = hooks
+    if hooks and not proj.subtitle.hook_text:
+        proj.subtitle.hook_text = hooks[0]
+    save_project(proj)
+    return proj.model_dump()
+
+
+@app.post("/api/projects/{project_id}/ai-metadata")
+async def api_ai_metadata(project_id: str, model: str = Form("")):
+    proj = load_project(project_id)
+    if not proj:
+        raise HTTPException(404, "Proyek tidak ditemukan")
+    meta = generate_metadata_with_gemini(proj.raw_recap_text, model=model or None)
+    proj.metadata.titles = meta["titles"]
+    proj.metadata.caption = meta["caption"]
+    proj.metadata.hashtags = meta["hashtags"]
+    proj.metadata.thumbnail_text = meta["thumbnail_text"]
+    save_project(proj)
+    return proj.model_dump()
+
+
 @app.get("/api/projects/{project_id}/preview/{beat_id}/{pos}")
 async def api_preview_frame(project_id: str, beat_id: str, pos: str = "mid"):
     proj = load_project(project_id)
@@ -241,8 +403,10 @@ async def api_auto_track(project_id: str, beat_id: Optional[str] = None):
             continue
         prof = compute_track_profile(video_path, beat.start, beat.end)
         beat.offset_x = prof["offset_x"]
+        beat.offset_y = prof.get("offset_y", 0.0)
         beat.start_x = prof["start_x"]
         beat.end_x = prof["end_x"]
+        beat.track_source = prof["method"] if prof["method"] in ("anime_face", "motion") else "manual"
 
     save_project(proj)
     return proj.model_dump()
@@ -259,13 +423,69 @@ async def api_upload_beat_audio(project_id: str, beat_id: str, file: UploadFile 
 
     audio_dir = project_dir(project_id) / "custom_audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
-    ext = Path(file.filename or "audio.mp3").suffix.lower() or ".mp3"
-    dest = audio_dir / f"{beat_id}{ext}"
-    with open(dest, "wb") as out:
+    ext = Path(file.filename or "audio.webm").suffix.lower() or ".webm"
+    raw_dest = audio_dir / f"{beat_id}_raw{ext}"
+    with open(raw_dest, "wb") as out:
         shutil.copyfileobj(file.file, out)
-    beat.custom_audio_path = str(dest)
+
+    final_mp3 = audio_dir / f"{beat_id}.mp3"
+    convert_mic_recording(raw_dest, final_mp3)
+    beat.custom_audio_path = str(final_mp3)
     save_project(proj)
     return proj.model_dump()
+
+
+@app.post("/api/projects/{project_id}/thumbnail/candidates")
+async def api_thumb_candidates(project_id: str):
+    proj = load_project(project_id)
+    if not proj:
+        raise HTTPException(404, "Proyek tidak ditemukan")
+    vp = _resolve_video_path(proj.source_video)
+    if not vp:
+        raise HTTPException(400, "Video sumber belum dipilih")
+    return {"candidates": extract_thumbnail_candidates(proj, vp)}
+
+
+@app.post("/api/projects/{project_id}/thumbnail/render")
+async def api_thumb_render(
+    project_id: str,
+    candidate_filename: str = Form(...),
+    headline_text: str = Form(""),
+):
+    proj = load_project(project_id)
+    if not proj:
+        raise HTTPException(404, "Proyek tidak ditemukan")
+    cand_path = project_dir(project_id) / "cache" / "thumb_candidates" / Path(candidate_filename).name
+    if not cand_path.exists():
+        raise HTTPException(404, "Kandidat frame tidak ditemukan")
+    out_jpg = project_dir(project_id) / "thumbnail.jpg"
+    render_thumbnail(cand_path, out_jpg, headline_text=headline_text or proj.metadata.thumbnail_text)
+    return {"ok": True, "url": f"/api/projects/{project_id}/thumbnail.jpg"}
+
+
+@app.get("/api/projects/{project_id}/thumbnail.jpg")
+async def api_get_thumbnail(project_id: str):
+    t = project_dir(project_id) / "thumbnail.jpg"
+    if not t.exists():
+        raise HTTPException(404, "Thumbnail belum dibuat")
+    return FileResponse(t, media_type="image/jpeg")
+
+
+@app.get("/api/presets")
+async def api_list_presets():
+    return {"presets": [p.model_dump() for p in list_presets()]}
+
+
+@app.post("/api/presets")
+async def api_save_preset(preset: ChannelPreset):
+    return save_preset(preset).model_dump()
+
+
+@app.delete("/api/presets/{slug}")
+async def api_delete_preset(slug: str):
+    if not delete_preset(slug):
+        raise HTTPException(404, "Preset tidak ditemukan")
+    return {"ok": True}
 
 
 @app.post("/api/projects/{project_id}/render")
@@ -282,7 +502,7 @@ async def api_start_render(project_id: str, mode: str = Form("draft")):
         raise HTTPException(400, "Belum ada beat untuk dirender")
 
     if not _render_lock.acquire(blocking=False):
-        raise HTTPException(409, "Sedang ada proses render lain yang berjalan. Tunggu hingga selesai.")
+        raise HTTPException(409, "Sedang ada proses render lain yang berjalan.")
 
     _set_status(project_id, "running", 1, f"Memulai render {mode}...")
 
@@ -327,7 +547,73 @@ async def api_download_output(project_id: str, mode: str):
     return FileResponse(out_file, media_type="video/mp4", filename=f"shinshort_{project_id}_{mode}.mp4")
 
 
+@app.get("/api/projects/{project_id}/caption.srt")
+async def api_download_srt(project_id: str):
+    srt = project_dir(project_id) / "caption.srt"
+    if not srt.exists():
+        raise HTTPException(404, "caption.srt belum tersedia")
+    return FileResponse(srt, media_type="text/plain", filename=f"shinshort_{project_id}.srt")
+
+
+@app.get("/api/projects/{project_id}/export-pack")
+async def api_export_pack(project_id: str):
+    proj = load_project(project_id)
+    if not proj:
+        raise HTTPException(404, "Proyek tidak ditemukan")
+    zip_path = build_export_pack(proj)
+    return FileResponse(zip_path, media_type="application/zip", filename=f"shinshort_{project_id}_pack.zip")
+
+
+@app.post("/api/projects/{project_id}/telegram")
+async def api_send_telegram(project_id: str, mode: str = Form("final")):
+    proj = load_project(project_id)
+    if not proj:
+        raise HTTPException(404, "Proyek tidak ditemukan")
+    pdir = project_dir(project_id)
+    vid = pdir / f"output_{mode}.mp4"
+    if not vid.exists():
+        vid = pdir / "output_draft.mp4"
+    thumb = pdir / "thumbnail.jpg"
+    return send_to_telegram(proj, video_path=vid if vid.exists() else None, thumb_path=thumb if thumb.exists() else None)
+
+
 @app.post("/api/projects/{project_id}/clear-cache")
 async def api_clear_cache(project_id: str, keep_outputs: bool = True):
     clear_project_cache(project_id, keep_outputs=keep_outputs)
     return {"ok": True}
+
+
+# Queue endpoints
+@app.get("/api/queue")
+async def api_queue_list():
+    return {"items": queue_manager.list_items()}
+
+
+@app.post("/api/queue/enqueue")
+async def api_queue_enqueue(project_id: str = Form(...), mode: str = Form("draft")):
+    return queue_manager.enqueue(project_id, mode=mode).model_dump()
+
+
+@app.post("/api/queue/pause")
+async def api_queue_pause():
+    queue_manager.pause_all()
+    return {"ok": True}
+
+
+@app.post("/api/queue/resume")
+async def api_queue_resume():
+    queue_manager.resume_all()
+    return {"ok": True}
+
+
+@app.post("/api/queue/{item_id}/retry")
+async def api_queue_retry(item_id: str):
+    it = queue_manager.retry_item(item_id)
+    if not it:
+        raise HTTPException(404, "Item tidak ditemukan atau tidak bisa di-retry")
+    return it.model_dump()
+
+
+@app.delete("/api/queue/{item_id}")
+async def api_queue_cancel(item_id: str):
+    return {"ok": queue_manager.cancel_item(item_id)}

@@ -1,6 +1,12 @@
+.env
 projects/
 inputs/
 bgm/
+sfx/*
+!sfx/.gitkeep
+presets/*
+!presets/.gitkeep
+assets/*.xml
 __pycache__/
 *.pyc
 .venv/
